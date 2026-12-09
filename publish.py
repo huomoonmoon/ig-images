@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """雲端發文（GitHub Actions 執行）：從 queue/ 挑最舊、還沒發的一篇發到 @symbiosis_ore。
 
-queue/post-NN/ 裡放 01.jpg…（2–10 張）與 caption.txt；發完寫 published.json。
+queue/post-NN/ 裡放 01.jpg…（2–10 張）與 caption.txt；有 reel.mp4 的改發 Reels；發完寫 published.json。
 流程依 Meta〈內容發佈〉：圖片 JPEG、公開網址 → 每張建 is_carousel_item 容器 → CAROUSEL 容器
 → 等 status_code=FINISHED → media_publish。權杖來自 GitHub secret IG_TOKEN。
 DRY_RUN=1 時建好輪播容器就停，不發佈。
@@ -96,6 +96,31 @@ def story(post):
                             "-b", f"{post}：{e.code}\n\n記錄：{os.environ.get('RUN_URL', '')}"], check=False)
 
 
+def done(post, mid):
+    link = call("GET", mid, fields="permalink").get("permalink", "")
+    json.dump({"published_at": datetime.datetime.utcnow().isoformat() + "Z", "media_id": mid, "permalink": link},
+              open(f"{post}/published.json", "w"), ensure_ascii=False, indent=1)
+    print(f"已發佈 {post} {link}")
+    return link
+
+
+def reel(post):
+    """短影片（霍霍 2026-12-10 同意）：資料夾放 reel.mp4＋caption.txt，可加 cover.jpg 當封面。
+    輪播只推給既有粉絲，Reels 才會推給沒追蹤的人。不發限動。"""
+    caption = open(f"{post}/caption.txt", encoding="utf-8").read().strip()
+    url = f"{PAGES}/{post}/reel.mp4"
+    urllib.request.urlopen(urllib.request.Request(url, method="HEAD"), timeout=30)
+    extra = {"cover_url": f"{PAGES}/{post}/cover.jpg"} if os.path.exists(f"{post}/cover.jpg") else {}
+    cid = call("POST", f"{IG_ID}/media", media_type="REELS", video_url=url, caption=caption,
+               share_to_feed="true", **extra)["id"]
+    wait_finished(cid, "Reels")
+    if DRY:
+        print(f"[dry-run] {post}：Reels 草稿已建好，未發佈")
+        return
+    done(post, publish(cid))
+    print(f"剩餘存稿 {len(pending())} 篇")
+
+
 def pending():
     return [d for d in sorted(glob.glob("queue/post-*")) if not os.path.exists(f"{d}/published.json")]
 
@@ -105,6 +130,8 @@ def main():
     if not todo:
         raise SystemExit("存稿用完了，沒有可發的篇")
     post = todo[0]
+    if os.path.exists(f"{post}/reel.mp4"):
+        return reel(post)
     imgs = sorted(glob.glob(f"{post}/0[1-9].jpg")) + sorted(glob.glob(f"{post}/10.jpg"))
     if not 2 <= len(imgs) <= 10:
         raise SystemExit(f"{post} 圖片數 {len(imgs)} 不在 2–10 張")
@@ -119,11 +146,7 @@ def main():
         print(f"[dry-run] {post}：{len(kids)} 張已建成輪播草稿，未發佈")
         story(post)
         return
-    mid = publish(cid)
-    link = call("GET", mid, fields="permalink").get("permalink", "")
-    json.dump({"published_at": datetime.datetime.utcnow().isoformat() + "Z", "media_id": mid, "permalink": link},
-              open(f"{post}/published.json", "w"), ensure_ascii=False, indent=1)
-    print(f"已發佈 {post} {link}")
+    link = done(post, publish(cid))
     story(post)
     left = len(pending())
     print(f"剩餘存稿 {left} 篇")
