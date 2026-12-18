@@ -11,7 +11,7 @@ import datetime, glob, json, os, subprocess, time, urllib.error, urllib.parse, u
 PAGES = "https://huomoonmoon.github.io/ig-images"
 IG_ID = "17841442829112510"
 API = "https://graph.instagram.com/v26.0"
-TOKEN = os.environ["IG_TOKEN"]
+TOKEN = os.environ["IG_TOKEN"].strip()
 DRY = os.environ.get("DRY_RUN") == "1"
 
 
@@ -26,8 +26,8 @@ def call(method, path, tries=3, **params):
         except urllib.error.HTTPError as e:
             err = e.read().decode()[:300]
             retry = '"is_transient":true' in err or e.code >= 500
-        except urllib.error.URLError as e:
-            err, retry = str(e.reason), True
+        except OSError as e:  # 含 URLError 與等回應逾時
+            err, retry = str(e), True
         if not retry or i + 1 == tries:
             raise SystemExit(f"API 錯誤 {path}：{err}")
         print(f"暫時性錯誤，{i + 1} 分鐘後重試 {path}：{err}")
@@ -50,21 +50,35 @@ def publish(cid):
 SLOTS = {1: 12, 5: 13}  # 週二 12:00 UTC（台灣 20:00）、週六 13:00 UTC（台灣 21:00）
 
 
+def slot_wait(now, published):
+    """離發文時間還有幾秒；負數＝已經晚了，要立刻補發；None＝這個時段已經發過。
+    排程可能拖到隔天（UTC）才啟動，所以往回找最近的發文日，不能只看今天星期幾。"""
+    days = (now - datetime.timedelta(days=i) for i in range(7))
+    day = next(d for d in days if d.weekday() in SLOTS)
+    target = day.replace(hour=SLOTS[day.weekday()], minute=0, second=0, microsecond=0)
+    since = target - datetime.timedelta(hours=20)  # 約台灣發文日 00:00 起，當天手動發過也算
+    if any(t > since for t in published):
+        return None
+    return (target - now).total_seconds()
+
+
 def wait_for_slot():
     """GitHub 排程常延遲數小時，所以 cron 提早觸發，在這裡等到發文時間。"""
     now = datetime.datetime.now(datetime.timezone.utc)
-    for d in glob.glob("queue/post-*/published.json"):  # 同一時段已有別的 run 發過就不再發
-        t = datetime.datetime.fromisoformat(json.load(open(d))["published_at"].rstrip("Z")).replace(tzinfo=datetime.timezone.utc)
-        if now - t < datetime.timedelta(hours=12):
-            raise SystemExit(0)
-    target = now.replace(hour=SLOTS[now.weekday()], minute=0, second=0, microsecond=0)
-    wait = (target - now).total_seconds()
+    published = [datetime.datetime.fromisoformat(json.load(open(d))["published_at"].rstrip("Z")).replace(tzinfo=datetime.timezone.utc)
+                 for d in glob.glob("queue/post-*/published.json")]
+    wait = slot_wait(now, published)
+    if wait is None:
+        print("這個時段已經發過，不再發")
+        raise SystemExit(0)
     if wait > 5.5 * 3600:  # 超過 job 時限，交給較晚那個 cron
         print("離發文時間太久，交給下一個排程")
         raise SystemExit(0)
     if wait > 0:
-        print(f"等 {wait / 60:.0f} 分鐘到 {target:%H:%M} UTC")
+        print(f"等 {wait / 60:.0f} 分鐘")
         time.sleep(wait)
+    else:
+        print(f"晚了 {-wait / 3600:.1f} 小時，立刻補發")
 
 
 def wait_finished(cid, what):
@@ -97,11 +111,18 @@ def story(post):
 
 
 def done(post, mid):
-    link = call("GET", mid, fields="permalink").get("permalink", "")
-    json.dump({"published_at": datetime.datetime.utcnow().isoformat() + "Z", "media_id": mid, "permalink": link},
-              open(f"{post}/published.json", "w"), ensure_ascii=False, indent=1)
-    print(f"已發佈 {post} {link}")
-    return link
+    """先記下已發佈再查連結：查連結失敗也不能讓同一篇下次又發一次。"""
+    rec = {"published_at": datetime.datetime.utcnow().isoformat() + "Z", "media_id": mid, "permalink": ""}
+
+    def save():
+        with open(f"{post}/published.json", "w") as f:
+            json.dump(rec, f, ensure_ascii=False, indent=1)
+
+    save()
+    rec["permalink"] = call("GET", mid, fields="permalink").get("permalink", "")
+    save()
+    print(f"已發佈 {post} {rec['permalink']}")
+    return rec["permalink"]
 
 
 def reel(post):
@@ -156,12 +177,13 @@ def main():
 
 
 if __name__ == "__main__":
-    if os.environ.get("SCHEDULED") == "1":
-        wait_for_slot()
     try:
+        if os.environ.get("SCHEDULED") == "1":
+            wait_for_slot()
         main()
-    except SystemExit as e:
-        if e.code not in (None, 0) and not DRY:  # 失敗就開 issue，GitHub 會寄信通知
+    except (SystemExit, Exception) as e:
+        why = e.code if isinstance(e, SystemExit) else repr(e).replace(TOKEN, "***")  # issue 是公開的
+        if why not in (None, 0) and not DRY:  # 任何失敗都開 issue，GitHub 會寄信通知
             subprocess.run(["gh", "issue", "create", "-t", "IG 發文失敗",
-                            "-b", f"{e.code}\n\n記錄：{os.environ.get('RUN_URL', '')}"], check=False)
+                            "-b", f"{why}\n\n記錄：{os.environ.get('RUN_URL', '')}"], check=False)
         raise

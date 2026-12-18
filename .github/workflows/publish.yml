@@ -19,6 +19,8 @@ jobs:
     timeout-minutes: 350
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: main  # 排隊的 run 預設拿觸發當下的舊版，會看不到剛寫入的 published.json 而重複發
       - run: python3 publish.py
         env:
           IG_TOKEN: ${{ secrets.IG_TOKEN }}
@@ -26,8 +28,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SCHEDULED: ${{ github.event_name == 'schedule' && '1' || '0' }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-      - if: github.event_name == 'schedule' || inputs.dry_run != '1'
+      # 發文那步失敗也要存「已發」紀錄，否則已發出的那篇下次會重發
+      - if: always() && (github.event_name == 'schedule' || inputs.dry_run != '1')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add -A queue && git diff --cached --quiet || (git commit -m "已發佈" && git push)
+          git add -A queue
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "已發佈"
+          git pull --rebase && git push || {
+            gh issue create -t "IG 已發文，但紀錄沒存進 GitHub" -b "下次會重複發同一篇，請先補 published.json。記錄：$RUN_URL"
+            exit 1
+          }
